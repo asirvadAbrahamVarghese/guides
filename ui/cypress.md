@@ -463,4 +463,46 @@ it('can delete a rate', () => { /* ... */ });
 
 **Guidelines:** Start with workflow tests for happy paths, use separate tests for edge cases and validations.
 
+#### 7. Typing into React-controlled inputs
+
+When typing into React-controlled inputs (DDF fields backed by final-form, Carbon `TextInput`, `TextArea`, or `NumberInput`), Cypress may trigger a **"Maximum update depth exceeded"** React error or produce **wrong final values** in number fields. This does not happen in the live app because real users type slowly enough for React to batch updates.
+
+**Root cause:** Cypress v16.0.0 changed the default `.type()` `delay` from `10 ms` to `0 ms` ([`.type()` history](https://docs.cypress.io/api/commands/type#History)). At 0 ms each keystroke fires a synchronous React update cycle:
+- DDF's `useFieldApi` calls final-form's `onChange` → runs `runRecordLevelValidation` + `notifyFieldListeners` + `notifyFormListeners` on every character.
+- Carbon's `TextInput`/`TextArea` runs a `useEffect` that calls `setTextCount` on every re-render triggered by the value change.
+- Stacking these synchronous cycles on a long string hits React's internal 50-level nested-update guard → *"Maximum update depth exceeded"*.
+- Carbon's `NumberInput` has an internal `useState` + `useEffect` feedback loop that resets the DOM value from intermediate form-state values (e.g. `3` while typing `30`), producing the wrong final number at 0 ms.
+
+**Fix:** Pass `{ delay: 10 }` to `.type()` on the affected fields. This restores the inter-keystroke gap that React needs to process updates one at a time:
+
+```javascript
+// textarea (e.g. a long JSON auth key)
+cy.getFormTextareaById({ textareaId: field.id }).type(values[field.id], { delay: 10 });
+
+// number input
+cy.getFormInputFieldByIdAndType({ inputId: field.id, inputType: 'number' })
+  .clear()
+  .type(values[field.id], { delay: 10 });
+
+// text input with maxLength validator (256-char boundary triggers an extra spurious onChange)
+cy.get('input#description').type(longText, { delay: 10 });
+```
+
+**When to apply it:** these are independent (OR) conditions. Any **one** of them is enough to need `{ delay: 10 }`; they do not have to occur together.
+- Any `textarea` field bound to a DDF/final-form schema (especially ones holding long values like JSON keys).
+- Any `input[type="number"]` rendered by Carbon's `NumberInput` via DDF.
+- Any `input[type="text"]` that has both a `maxLength` HTML attribute **and** a DDF `MAX_LENGTH` validator. This is a variant of the first case: it is the same validator/re-render chain, but the attribute silently drops the character at the boundary, producing an extra `onChange` with an unchanged value that re-triggers the whole chain. (The `maxLength` attribute alone, or the validator alone, does not cause it.)
+
+Short, plain text inputs without these traits do not need the delay.
+
+**Re-evaluating this workaround:** the delay works around timing sensitivity in the app's form stack, not a bug in Cypress, so it is not tied to a single upstream issue. No upstream bug report was found for the Carbon/DDF behaviour at the time of writing (Cypress 16.3.0, `@carbon/react` 1.116, `@data-driven-forms/*` 4.2, `final-form` 5.0.0, `react-final-form` 6.5.9, React 19.3). The Cypress change itself is intentional and documented. Re-check when any of these change:
+- `@carbon/react`: `NumberInput` controlled-value handling, `TextInput`/`TextArea` character counter effect.
+- `@data-driven-forms/react-form-renderer` / `carbon-component-mapper`: `useFieldApi` and the text, textarea and number field mappers.
+- `final-form` / `react-final-form`: synchronous notification of field and form listeners.
+- Cypress: the default `.type()` `delay`.
+
+To test whether the delay is still needed, remove `{ delay: 10 }` and run the affected specs: `cloud_provider.cy.js` (GOOGLE_COMPUTE `auth_key` and the number/port fields) and `condition-form.cy.js` (255-character `description`). If they pass repeatedly, including in CI, the workaround can go.
+
+**Note:** The `uncaught:exception` handler in `cypress/support/e2e.js` does **not** suppress `Maximum update depth exceeded` — if you see this error it means the input needs `{ delay: 10 }`, not a new suppression rule.
+
 </details>
